@@ -365,33 +365,23 @@ Lệnh này chạy Uvicorn và trình duyệt, nhập toàn bộ ảnh từ Driv
 
 Trên Windows, kiểm thử dùng Edge đã cài trên máy. Với Linux/macOS, cài trình duyệt kiểm thử bằng `python -m playwright install chromium` trước khi chạy. Kiểm thử này cần Internet và có thể mất vài phút tùy số ảnh/kết nối; thời gian chờ nhập mặc định là 600 giây, có thể đổi bằng `--timeout`.
 
-## 10. Deploy lên Vercel từ Git
+## 10. Deploy lên Vercel
 
-Vercel build từ **repo trên GitHub**, không phải từ máy local. Vì vậy các file mà service cần lúc chạy nằm trong repo: năm file lớn qua **Git LFS** (xem `.gitattributes`): hai model `.onnx`, `storage/faces.faiss`, `storage/metadata.json`, `storage/drive_import.json`. Git chỉ lưu con trỏ nhỏ; nội dung thật nằm trong kho LFS của GitHub. `storage/best_config.json` là file Git thường.
+Repo này **public**, còn `storage/faces.faiss` chứa embedding khuôn mặt (dữ liệu sinh trắc học) của người tham gia. Vì vậy model và index **không** nằm trong Git: `.gitignore` chặn chúng, và Vercel phải deploy từ thư mục local có đủ file.
 
-**Repo phải ở chế độ private.** `storage/faces.faiss` chứa embedding khuôn mặt (dữ liệu sinh trắc học) của người tham gia; không bao giờ đưa nó vào repo public hoặc fork public.
+### Không deploy tự động từ Git
 
-### Thiết lập một lần
+`vercel.json` có `"git": {"deploymentEnabled": false}`: Vercel **không** build khi push/merge (bản build từ GitHub không có model, index nên sẽ hỏng). Không xóa dòng này khi repo còn public.
 
-1. Trên Vercel: **Project → Settings → Git → Git LFS: bật**, *trước* khi push các file LFS. Nếu tắt, bản build chỉ có con trỏ và `/ready` trả `503` với `lfs_pointers`; khi đó bật lên rồi **Redeploy** bản build đó.
-2. Cài Git LFS (`git lfs install`; trên Windows Git LFS đi kèm Git for Windows).
-
-### Mỗi lần cập nhật ảnh / index
+### Mỗi lần deploy
 
 ```bash
 git pull
-# nhập ảnh hoặc chạy lại index ở máy local (mục 4 và 5), sau đó:
-git add storage/faces.faiss storage/metadata.json storage/drive_import.json
-git commit -m "index: <số ảnh> photos"
-git push            # Vercel tự deploy main
+git log -1 --oneline        # đúng commit mới nhất của main
+vercel deploy --prod        # gửi code + models/ + storage/ ở máy local
+curl -s https://facesearch-kappa.vercel.app/ready     # phải là {"status":"ready"}
 ```
 
-### Kiểm tra sau mỗi lần deploy
+`/ready` trả `503` kèm danh sách file thiếu nếu bản deploy thiếu model hoặc index.
 
-```bash
-curl -s https://facesearch-kappa.vercel.app/ready      # {"status":"ready"}
-curl -sI "https://facesearch-kappa.vercel.app/thumbnails/<ảnh>.jpg?w=720"   # 200, image/jpeg, s-maxage
-```
-
-Không dùng `vercel deploy` từ máy local nữa: bản đó có thể khác repo (đã xảy ra ngày 30/11: code cũ + index mới).
-
+Muốn deploy tự động khi merge (không cần máy local): chuyển repo sang **private**, rồi đưa model và index vào Git LFS (`.gitattributes` đã có sẵn quy tắc) và bỏ Ignored Build Step.

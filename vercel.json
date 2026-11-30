@@ -6,5 +6,8 @@
       "excludeFiles": "{data/event_photos/**,data/queries/**,tests/**,codex/**,scripts/**,*.md,.env,requirements-dev.txt}",
       "maxDuration": 300
     }
+  },
+  "git": {
+    "deploymentEnabled": false
   }
 }
