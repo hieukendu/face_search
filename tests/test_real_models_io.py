@@ -21,10 +21,22 @@ from src.drive_import import DrivePhoto
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _is_real_file(path):
+    """A file with real content: not missing and not a Git LFS pointer (a clone without `git lfs`)."""
+    try:
+        with path.open("rb") as handle:
+            return handle.read(len(app.LFS_POINTER_PREFIX)) != app.LFS_POINTER_PREFIX
+    except OSError:
+        return False
+
+
 def _find_real_photo():
     metadata_path = ROOT / "storage" / "metadata.json"
-    if metadata_path.is_file():
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if _is_real_file(metadata_path):
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except ValueError:
+            return None
         for item in metadata.values():
             path = ROOT / item["photo_path"]
             if path.is_file():
@@ -37,8 +49,8 @@ REAL_PHOTO = _find_real_photo()
 
 @unittest.skipUnless(
     REAL_PHOTO is not None
-    and (ROOT / "models" / "scrfd_10g.onnx").is_file()
-    and (ROOT / "models" / "arcface_w600k_r50.onnx").is_file(),
+    and _is_real_file(ROOT / "models" / "scrfd_10g.onnx")
+    and _is_real_file(ROOT / "models" / "arcface_w600k_r50.onnx"),
     "download both models and import Drive photos to run the real-model integration test",
 )
 class RealModelsIOTest(unittest.TestCase):

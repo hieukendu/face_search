@@ -18,7 +18,7 @@ from urllib.parse import quote
 import cv2
 import numpy as np
 from fastapi import FastAPI, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
@@ -885,6 +885,52 @@ def health():
     Test server hoạt động.
     """
     return {"status": "ok"}
+
+
+# Git LFS replaces a large file with a small text pointer that starts with this line. A deploy that checks out the
+# repo without fetching LFS objects (Vercel's "Git LFS" switch off) gets pointers in place of the models and index.
+LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/"
+
+
+def _runtime_files(config: dict) -> list[Path]:
+    """Every file a deploy needs to serve search, the album, and photos."""
+    return [
+        STORAGE_DIR / "best_config.json",
+        MODELS_DIR / config.get("detector_model", "scrfd_10g.onnx"),
+        MODELS_DIR / config.get("embedding_model", "arcface_w600k_r50.onnx"),
+        STORAGE_DIR / "faces.faiss",
+        STORAGE_DIR / "metadata.json",
+        STORAGE_DIR / "drive_import.json",
+    ]
+
+
+@app.get("/ready")
+def ready():
+    """Readiness: 200 only when this deploy has every runtime file (/health stays a liveness check)."""
+    missing, lfs_pointers, invalid = [], [], []
+    try:
+        config = _read_config()
+    except (FileNotFoundError, RuntimeError):
+        # Missing: listed below with the other files. Unreadable or not an object: search cannot start.
+        config = {}
+        if (STORAGE_DIR / "best_config.json").is_file():
+            invalid.append("storage/best_config.json")
+    for path in _runtime_files(config):
+        name = path.relative_to(PROJECT_ROOT).as_posix()
+        try:
+            with path.open("rb") as handle:
+                head = handle.read(len(LFS_POINTER_PREFIX))
+        except OSError:
+            missing.append(name)
+            continue
+        if head == LFS_POINTER_PREFIX:
+            lfs_pointers.append(name)
+    if missing or lfs_pointers or invalid:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "missing": missing, "lfs_pointers": lfs_pointers, "invalid": invalid},
+        )
+    return {"status": "ready"}
 
 
 @app.post("/events")
