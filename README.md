@@ -369,9 +369,9 @@ Trên Windows, kiểm thử dùng Edge đã cài trên máy. Với Linux/macOS, 
 
 Repo này **public**, còn `storage/faces.faiss` chứa embedding khuôn mặt (dữ liệu sinh trắc học) của người tham gia. Vì vậy model và index **không** nằm trong Git: `.gitignore` chặn chúng, và Vercel phải deploy từ thư mục local có đủ file.
 
-### Thiết lập một lần
+### Không deploy tự động từ Git
 
-- Vercel: **Project → Settings → Git → Ignored Build Step**: lệnh `exit 0`. Nếu không, mỗi lần push/merge lên `main` Vercel sẽ build từ GitHub (không có model, index) và đưa một bản hỏng lên production.
+`vercel.json` có `"git": {"deploymentEnabled": false}`: Vercel **không** build khi push/merge (bản build từ GitHub không có model, index nên sẽ hỏng). Không xóa dòng này khi repo còn public.
 
 ### Mỗi lần deploy
 
