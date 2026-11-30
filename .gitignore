@@ -214,6 +214,14 @@ data/event_photos/*
 data/queries/*
 models/*.onnx
 storage/*
+# ...except the files a deploy needs (tracked with Git LFS, see .gitattributes). Other storage/ files
+# (thumbnails/, no_faces.json, caches) stay local.
+!models/scrfd_10g.onnx
+!models/arcface_w600k_r50.onnx
+!storage/best_config.json
+!storage/faces.faiss
+!storage/metadata.json
+!storage/drive_import.json
 
 # PyPI configuration file
 .pypirc

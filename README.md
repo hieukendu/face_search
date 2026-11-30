@@ -317,7 +317,8 @@ Nếu cài lại `requirements.txt`, gói CPU sẽ được yêu cầu cài lạ
 | Phương thức | Đường dẫn | Công dụng |
 |---|---|---|
 | `GET` | `/` | Giao diện album, nhập Drive, tìm kiếm và tải ảnh |
-| `GET` | `/health` | Kiểm tra server hoạt động |
+| `GET` | `/health` | Kiểm tra server hoạt động (liveness) |
+| `GET` | `/ready` | `200` khi bản deploy có đủ model, index, `metadata.json`, `drive_import.json`; `503` kèm danh sách file thiếu hoặc chỉ là con trỏ Git LFS |
 | `POST` | `/events` | Nhập toàn bộ ảnh từ thư mục Drive cố định; không cần body |
 | `POST` | `/search` | Tìm ảnh bằng một selfie; multipart field `file` |
 | `GET` | `/event-photos/<đường-dẫn-ảnh>` | Xem ảnh sự kiện đã lưu |
@@ -363,3 +364,32 @@ python -B tests/ui_drive_smoke.py
 Lệnh này chạy Uvicorn và trình duyệt, nhập toàn bộ ảnh từ Drive thật vào album/index tạm rỗng, tìm kiếm, tải ảnh gốc và ZIP rồi đối chiếu nội dung. Đồng thời kiểm tra server vẫn phản hồi và từ chối đợt nhập thứ hai trong lúc đang xử lý. Không dùng ảnh tải sẵn hay giả lập phản hồi Drive. Album/index đang sử dụng được giữ nguyên; dữ liệu và server kiểm thử được tự dọn khi kết thúc.
 
 Trên Windows, kiểm thử dùng Edge đã cài trên máy. Với Linux/macOS, cài trình duyệt kiểm thử bằng `python -m playwright install chromium` trước khi chạy. Kiểm thử này cần Internet và có thể mất vài phút tùy số ảnh/kết nối; thời gian chờ nhập mặc định là 600 giây, có thể đổi bằng `--timeout`.
+
+## 10. Deploy lên Vercel từ Git
+
+Vercel build từ **repo trên GitHub**, không phải từ máy local. Vì vậy các file mà service cần lúc chạy nằm trong repo qua **Git LFS** (xem `.gitattributes`): hai model `.onnx`, `storage/faces.faiss`, `storage/metadata.json`, `storage/drive_import.json` (cùng `storage/best_config.json`). Git chỉ lưu con trỏ nhỏ; nội dung thật nằm trong kho LFS của GitHub.
+
+### Thiết lập một lần
+
+1. Cài Git LFS (`git lfs install`; trên Windows Git LFS đi kèm Git for Windows).
+2. Trên Vercel: **Project → Settings → Git → Git LFS: bật**. Nếu tắt, bản build chỉ có con trỏ và `/ready` trả `503` với `lfs_pointers`.
+
+### Mỗi lần cập nhật ảnh / index
+
+```bash
+git pull
+# nhập ảnh hoặc chạy lại index ở máy local (mục 4 và 5), sau đó:
+git add storage/faces.faiss storage/metadata.json storage/drive_import.json
+git commit -m "index: <số ảnh> photos"
+git push            # Vercel tự deploy main
+```
+
+### Kiểm tra sau mỗi lần deploy
+
+```bash
+curl -s https://facesearch-kappa.vercel.app/ready      # {"status":"ready"}
+curl -sI "https://facesearch-kappa.vercel.app/thumbnails/<ảnh>.jpg?w=720"   # 200, image/jpeg, s-maxage
+```
+
+Không dùng `vercel deploy` từ máy local nữa: bản đó có thể khác repo (đã xảy ra ngày 30/11: code cũ + index mới).
+

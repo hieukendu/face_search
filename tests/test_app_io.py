@@ -190,6 +190,40 @@ class AppIOTest(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(list(self.album.iterdir()), [])
 
+    def test_ready_reports_missing_files_and_lfs_pointers(self):
+        models = self.root / "models"
+        with patch.object(app, "MODELS_DIR", models):
+            missing = self.client.get("/ready")
+            self.assertEqual(missing.status_code, 503)
+            self.assertIn("storage/faces.faiss", missing.json()["missing"])
+            self.assertIn("models/scrfd_10g.onnx", missing.json()["missing"])
+            # /health stays a liveness check: the process is up even when the deploy is not ready.
+            self.assertEqual(self.client.get("/health").status_code, 200)
+
+            models.mkdir()
+            self.storage.mkdir(parents=True, exist_ok=True)
+            for path in (
+                self.storage / "best_config.json",
+                models / "scrfd_10g.onnx",
+                models / "arcface_w600k_r50.onnx",
+                self.storage / "metadata.json",
+                self.storage / "drive_import.json",
+            ):
+                path.write_bytes(b"{}")
+            # A checkout without LFS objects: the index is only a pointer.
+            (self.storage / "faces.faiss").write_bytes(
+                b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 123\n"
+            )
+            pointer = self.client.get("/ready")
+            self.assertEqual(pointer.status_code, 503)
+            self.assertEqual(pointer.json()["missing"], [])
+            self.assertEqual(pointer.json()["lfs_pointers"], ["storage/faces.faiss"])
+
+            (self.storage / "faces.faiss").write_bytes(b"\x00real index bytes")
+            ready = self.client.get("/ready")
+            self.assertEqual(ready.status_code, 200)
+            self.assertEqual(ready.json(), {"status": "ready"})
+
     def test_concurrent_import_is_rejected(self):
         app._import_lock.acquire()
         try:

@@ -1,0 +1,6 @@
+# Runtime assets the deployed service loads (app.py: models, face index, album list, photo -> Drive map).
+# Git LFS keeps the large bytes outside Git history; Vercel fetches them when "Git LFS" is on in the project settings.
+models/*.onnx filter=lfs diff=lfs merge=lfs -text
+storage/faces.faiss filter=lfs diff=lfs merge=lfs -text
+storage/metadata.json filter=lfs diff=lfs merge=lfs -text
+storage/drive_import.json filter=lfs diff=lfs merge=lfs -text
