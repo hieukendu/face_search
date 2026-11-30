@@ -219,6 +219,14 @@ class AppIOTest(unittest.TestCase):
             self.assertEqual(pointer.json()["missing"], [])
             self.assertEqual(pointer.json()["lfs_pointers"], ["storage/faces.faiss"])
 
+            # A config that exists but cannot be read keeps the deploy not ready (search could not start).
+            (self.storage / "faces.faiss").write_bytes(b"\x00real index bytes")
+            (self.storage / "best_config.json").write_text("{bad", encoding="utf-8")
+            broken = self.client.get("/ready")
+            self.assertEqual(broken.status_code, 503)
+            self.assertEqual(broken.json()["invalid"], ["storage/best_config.json"])
+            (self.storage / "best_config.json").write_bytes(b"{}")
+
             (self.storage / "faces.faiss").write_bytes(b"\x00real index bytes")
             ready = self.client.get("/ready")
             self.assertEqual(ready.status_code, 200)

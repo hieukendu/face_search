@@ -367,12 +367,14 @@ Trên Windows, kiểm thử dùng Edge đã cài trên máy. Với Linux/macOS, 
 
 ## 10. Deploy lên Vercel từ Git
 
-Vercel build từ **repo trên GitHub**, không phải từ máy local. Vì vậy các file mà service cần lúc chạy nằm trong repo qua **Git LFS** (xem `.gitattributes`): hai model `.onnx`, `storage/faces.faiss`, `storage/metadata.json`, `storage/drive_import.json` (cùng `storage/best_config.json`). Git chỉ lưu con trỏ nhỏ; nội dung thật nằm trong kho LFS của GitHub.
+Vercel build từ **repo trên GitHub**, không phải từ máy local. Vì vậy các file mà service cần lúc chạy nằm trong repo: năm file lớn qua **Git LFS** (xem `.gitattributes`): hai model `.onnx`, `storage/faces.faiss`, `storage/metadata.json`, `storage/drive_import.json`. Git chỉ lưu con trỏ nhỏ; nội dung thật nằm trong kho LFS của GitHub. `storage/best_config.json` là file Git thường.
+
+**Repo phải ở chế độ private.** `storage/faces.faiss` chứa embedding khuôn mặt (dữ liệu sinh trắc học) của người tham gia; không bao giờ đưa nó vào repo public hoặc fork public.
 
 ### Thiết lập một lần
 
-1. Cài Git LFS (`git lfs install`; trên Windows Git LFS đi kèm Git for Windows).
-2. Trên Vercel: **Project → Settings → Git → Git LFS: bật**. Nếu tắt, bản build chỉ có con trỏ và `/ready` trả `503` với `lfs_pointers`.
+1. Trên Vercel: **Project → Settings → Git → Git LFS: bật**, *trước* khi push các file LFS. Nếu tắt, bản build chỉ có con trỏ và `/ready` trả `503` với `lfs_pointers`; khi đó bật lên rồi **Redeploy** bản build đó.
+2. Cài Git LFS (`git lfs install`; trên Windows Git LFS đi kèm Git for Windows).
 
 ### Mỗi lần cập nhật ảnh / index
 

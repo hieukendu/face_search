@@ -892,12 +892,8 @@ def health():
 LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/"
 
 
-def _runtime_files() -> list[Path]:
+def _runtime_files(config: dict) -> list[Path]:
     """Every file a deploy needs to serve search, the album, and photos."""
-    try:
-        config = _read_config()
-    except (FileNotFoundError, RuntimeError):
-        config = {}
     return [
         STORAGE_DIR / "best_config.json",
         MODELS_DIR / config.get("detector_model", "scrfd_10g.onnx"),
@@ -911,8 +907,15 @@ def _runtime_files() -> list[Path]:
 @app.get("/ready")
 def ready():
     """Readiness: 200 only when this deploy has every runtime file (/health stays a liveness check)."""
-    missing, lfs_pointers = [], []
-    for path in _runtime_files():
+    missing, lfs_pointers, invalid = [], [], []
+    try:
+        config = _read_config()
+    except (FileNotFoundError, RuntimeError):
+        # Missing: listed below with the other files. Unreadable or not an object: search cannot start.
+        config = {}
+        if (STORAGE_DIR / "best_config.json").is_file():
+            invalid.append("storage/best_config.json")
+    for path in _runtime_files(config):
         name = path.relative_to(PROJECT_ROOT).as_posix()
         try:
             with path.open("rb") as handle:
@@ -922,10 +925,10 @@ def ready():
             continue
         if head == LFS_POINTER_PREFIX:
             lfs_pointers.append(name)
-    if missing or lfs_pointers:
+    if missing or lfs_pointers or invalid:
         return JSONResponse(
             status_code=503,
-            content={"status": "not_ready", "missing": missing, "lfs_pointers": lfs_pointers},
+            content={"status": "not_ready", "missing": missing, "lfs_pointers": lfs_pointers, "invalid": invalid},
         )
     return {"status": "ready"}
 
