@@ -40,6 +40,12 @@ EVENT_PHOTOS_DIR = PROJECT_ROOT / "data" / "event_photos"
 MODELS_DIR = PROJECT_ROOT / "models"
 STORAGE_DIR = PROJECT_ROOT / "storage"
 BLOB_CLIENT_BUNDLE = PROJECT_ROOT / "static" / "vercel-blob-client.js"
+# Album filenames carry a content digest ("name__<sha256-12>.jpg"), so a URL
+# always names the same bytes. Browsers keep a copy for a day; Vercel's CDN
+# keeps one (s-maxage) for this deployment, and a new deployment starts a fresh
+# cache. One Drive download per photo and width then serves every later visitor
+# from the edge. To pull a removed photo at once: `vercel cache purge --type cdn`.
+PHOTO_CACHE_CONTROL = "public, max-age=86400, s-maxage=31536000"
 if os.environ.get("VERCEL") != "1":
     EVENT_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -364,7 +370,7 @@ def _photo_response(photo_path: str, as_attachment: bool = False):
         return FileResponse(local_path)
 
     photo, contents = _get_remote_photo(relative)
-    headers = {"Cache-Control": "public, max-age=3600"}
+    headers = {"Cache-Control": PHOTO_CACHE_CONTROL}
     if as_attachment:
         headers["Content-Disposition"] = f'attachment; filename="{photo.name.replace(chr(34), "_")}"'
     media_type = "image/png" if Path(photo.name).suffix.lower() == ".png" else "image/jpeg"
@@ -442,24 +448,37 @@ def get_thumbnail(
     photo_path: str,
     w: int = Query(default=720, ge=120, le=1600),
 ):
-    path = _resolve_download_photo(EVENT_PHOTOS_DIR / photo_path)
+    relative = _normalize_photo_key(photo_path)
     try:
-        stat = path.stat()
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Ảnh không còn trong album.") from exc
-    relative = path.relative_to(EVENT_PHOTOS_DIR.resolve()).as_posix()
-    cache_key = hashlib.sha256(
-        f"{relative}\0{stat.st_mtime_ns}\0{stat.st_size}\0{w}".encode("utf-8")
-    ).hexdigest()
-    jpeg_bytes = _read_thumbnail_cache(cache_key)
-    if jpeg_bytes is None:
-        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-        jpeg_bytes = _render_thumbnail_image(image, w)
-        _write_thumbnail_cache(cache_key, jpeg_bytes)
+        path = _resolve_download_photo(EVENT_PHOTOS_DIR / relative)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        path = None
+
+    if path is None:
+        # Deployed album (Vercel): the original lives on Google Drive only. The
+        # CDN keeps the result (PHOTO_CACHE_CONTROL), so no instance disk cache:
+        # 2,800 photos x 2 widths would outgrow the 512 MB /tmp of one instance.
+        _, contents = _get_remote_photo(relative)
+        jpeg_bytes = _render_thumbnail_bytes(contents, w)
+    else:
+        try:
+            stat = path.stat()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Ảnh không còn trong album.") from exc
+        relative = path.relative_to(EVENT_PHOTOS_DIR.resolve()).as_posix()
+        cache_key = hashlib.sha256(
+            f"{relative}\0{stat.st_mtime_ns}\0{stat.st_size}\0{w}".encode("utf-8")
+        ).hexdigest()
+        jpeg_bytes = _read_thumbnail_cache(cache_key)
+        if jpeg_bytes is None:
+            jpeg_bytes = _render_thumbnail_image(cv2.imread(str(path), cv2.IMREAD_COLOR), w)
+            _write_thumbnail_cache(cache_key, jpeg_bytes)
     return Response(
         content=jpeg_bytes,
         media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": PHOTO_CACHE_CONTROL},
     )
 
 

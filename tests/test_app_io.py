@@ -473,7 +473,7 @@ class AppIOTest(unittest.TestCase):
         for resp in (r_land, r_port, r_small):
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.headers["content-type"], "image/jpeg")
-            self.assertEqual(resp.headers["cache-control"], "public, max-age=86400")
+            self.assertEqual(resp.headers["cache-control"], app.PHOTO_CACHE_CONTROL)
 
         img_land = cv2.imdecode(np.frombuffer(r_land.content, dtype=np.uint8), cv2.IMREAD_COLOR)
         img_port = cv2.imdecode(np.frombuffer(r_port.content, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -506,6 +506,30 @@ class AppIOTest(unittest.TestCase):
         img_third = cv2.imdecode(np.frombuffer(third.content, dtype=np.uint8), cv2.IMREAD_COLOR)
         self.assertEqual(img_third.shape[:2], (300, 150))
         self.assertEqual(len(list(cache_dir.glob("*.jpg"))), 2)
+
+    def test_thumbnail_falls_back_to_drive_and_caches_for_the_cdn(self):
+        remote = photo_bytes(140, width=1200, height=800)
+        drive_map = {"remote.png": DrivePhoto("remote-id", "remote.png")}
+        with patch.object(app, "_drive_photo_map", drive_map):
+            with patch.object(app, "download_drive_photo", return_value=remote) as download:
+                first = self.client.get("/thumbnails/remote.png", params={"w": 300})
+                second = self.client.get("/thumbnails/remote.png", params={"w": 300})
+                missing = self.client.get("/thumbnails/not-in-album.png", params={"w": 300})
+                original = self.client.get("/event-photos/remote.png")
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.headers["content-type"], "image/jpeg")
+        self.assertIn("s-maxage=", first.headers["cache-control"])
+        thumb = cv2.imdecode(np.frombuffer(first.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(thumb.shape[:2], (200, 300))
+        self.assertEqual(second.content, first.content)
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(original.content, remote)
+        self.assertIn("s-maxage=", original.headers["cache-control"])
+        # Drive thumbnails rely on the CDN, not the instance disk: nothing is
+        # written to /tmp, and a name outside the album never reaches Drive.
+        self.assertEqual(download.call_count, 3)
+        self.assertFalse((self.storage / "thumbnails").exists())
 
     def test_thumbnail_rejects_invalid_missing_traversal_symlink_non_image_and_corrupt(self):
         outside = self.root / "secret.png"
@@ -569,6 +593,7 @@ class AppIOTest(unittest.TestCase):
             "4": {"photo_path": "data/event_photos/notes.txt", "bbox": [0, 0, 10, 10]},
             "5": {"photo_path": "data/event_photos/DSC0003__ccc333.png", "bbox": [0, 0, 10, 10]},
         }
+        self.storage.mkdir(parents=True, exist_ok=True)
         (self.storage / "metadata.json").write_text(
             json.dumps(metadata, ensure_ascii=False),
             encoding="utf-8",
@@ -623,6 +648,7 @@ class AppIOTest(unittest.TestCase):
                 "0": {"photo_path": "data/event_photos/wrapped.jpg"},
             }
         }
+        self.storage.mkdir(parents=True, exist_ok=True)
         meta_file = self.storage / "metadata.json"
         meta_file.write_text(json.dumps(wrapped), encoding="utf-8")
         resp = self.client.get("/photos")
