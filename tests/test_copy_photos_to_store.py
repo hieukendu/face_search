@@ -111,7 +111,7 @@ class CopyPhotosTest(unittest.TestCase):
             patch.object(copy_job, "download_drive_photo", side_effect=[photo_bytes(40), contents]) as download,
         ):
             status, summary, _ = self.run_job([relative], s3)
-        self.assertEqual(download.call_args_list, [call(photo, None) for photo in candidates])
+        self.assertEqual(download.call_args_list, [call(photo, {}) for photo in candidates])
         self.assertEqual(status, 0)
         self.assertEqual(summary, {
             "album": 1, "complete": 1, "copied_now": 1, "deferred": 0,
@@ -161,7 +161,7 @@ class CopyPhotosTest(unittest.TestCase):
             report_path = Path(directory) / "report.json"
             status, summary, progress = self.run_job([blocked, good], s3, "--workers", "1", "--report", str(report_path))
             report = json.loads(report_path.read_text(encoding="utf-8"))
-        self.assertEqual(download.call_args_list, [call(candidates[0], None)] * 3 + [call(candidates[1], None)])
+        self.assertEqual(download.call_args_list, [call(candidates[0], {})] * 3 + [call(candidates[1], {})])
         self.assertEqual(sleep.call_args_list, [call(1), call(2)])
         self.assertEqual(status, 1)
         self.assertEqual(summary, {
@@ -226,6 +226,22 @@ class CopyPhotosTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("HEAD w1600/first.jpg: HTTP 403", progress)
         self.assertNotIn(R2_ENV["R2_SECRET_ACCESS_KEY"], progress)
+
+    def test_file_quota_is_deferred_without_retries(self):
+        contents = photo_bytes(120)
+        relative = f"q__{hashlib.sha256(contents).hexdigest()[:12]}.jpg"
+        quota = DriveImportError("Không tải được ảnh q.jpg.")
+        quota.__cause__ = RuntimeError(f"{copy_job.DRIVE_FILE_QUOTA} recently.")
+        with (
+            patch.object(copy_job, "list_drive_photos", return_value=[DrivePhoto("q", "q.jpg")]),
+            patch.object(copy_job, "download_drive_photo", side_effect=[quota]) as download,
+            patch.object(copy_job.time, "sleep") as sleep,
+        ):
+            status, summary, _ = self.run_job([relative], FakeS3())
+        self.assertEqual(download.call_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(status, 1)
+        self.assertEqual(summary["deferred"], 1)
 
     def test_check_exits_zero_only_with_all_keys_and_limit_has_partial_status(self):
         album = ["first.jpg", "second.png"]

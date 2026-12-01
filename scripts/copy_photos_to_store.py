@@ -120,15 +120,22 @@ def _check_photo(s3, bucket: str, relative: str) -> PhotoResult:
     return result
 
 
+# Drive's per-file quota message: the file stays refused for up to a day, so a retry only spends requests.
+DRIVE_FILE_QUOTA = "Too many users have viewed or downloaded this file"
+
+
 def _download_with_retry(photo: DrivePhoto) -> bytes:
     for delay in (1, 2, None):
         try:
-            contents = download_drive_photo(photo, None)
+            # An empty revision cache makes the helper try Drive's direct download address first, as the import does.
+            # With None it went straight to gdown's page scraping, which failed for most files on 1 Dec ("Cannot
+            # retrieve the public link") while the direct address served the same files.
+            contents = download_drive_photo(photo, {})
             if not contents:
                 raise DriveImportError("Drive returned no photo data.")
             return contents
-        except DriveImportError:
-            if delay is None:
+        except DriveImportError as exc:
+            if delay is None or DRIVE_FILE_QUOTA in str(exc.__cause__ or exc):
                 raise
             time.sleep(delay)
 
