@@ -395,6 +395,13 @@ Repo này **public**, còn `storage/faces.faiss` chứa embedding khuôn mặt (
    thành URL HTTPS của custom domain, ví dụ `https://photos.bkae.dev`. Sau đó deploy lại.
 
 Sau mỗi lần nhập ảnh mới, chạy lại lệnh sao chép và `--check` trước khi deploy.
+
+**Gỡ một ảnh** (ví dụ khi người trong ảnh yêu cầu): ảnh trên R2 là công khai và được cache tới 1 năm
+(`immutable`), nên xóa khỏi album thôi là chưa đủ.
+
+1. Xóa 3 tệp của ảnh trên R2: `originals/<tên>`, `w720/<tên>`, `w1600/<tên>`.
+2. Trên Cloudflare: Caching → Purge Cache → Custom Purge, dán 3 URL `https://<domain>/...` đó.
+3. Xóa ảnh khỏi album và index, deploy lại (bản deploy mới cũng xóa cache redirect của Vercel).
 Dùng `--album-url` trỏ đến server local đang hiển thị album mới nếu bản live vẫn dùng album cũ.
 
 ### Mỗi lần deploy

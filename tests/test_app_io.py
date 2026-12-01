@@ -50,8 +50,9 @@ STORE_URL = "https://photos.example.test"
 
 
 class StoreResponse:
-    def __init__(self, status, chunks=(), read_error=None):
+    def __init__(self, status, chunks=(), read_error=None, headers=None):
         self.status_code = status
+        self.headers = headers or {}
         self.chunks = chunks
         self.read_error = read_error
         self.closed = False
@@ -330,11 +331,14 @@ class AppIOTest(unittest.TestCase):
         self.assertEqual(match["photo_url"], "/event-photos/team/remote.png")
 
         original = photo_bytes(123)
-        upstream = StoreResponse(200, (original[:20], original[20:]))
+        upstream = StoreResponse(
+            200, (original[:20], original[20:]), headers={"Content-Length": str(len(original))},
+        )
         with patch.object(requests.Session, "request", return_value=upstream) as get:
             download = self.client.get(match["download_url"])
         self.assertEqual(download.status_code, 200)
         self.assertEqual(download.content, original)
+        self.assertEqual(download.headers["content-length"], str(len(original)))
         self.assertEqual(download.headers["content-type"], "image/png")
         self.assertEqual(download.headers["content-disposition"], 'attachment; filename="remote.png"')
         self.assertEqual(download.headers["cache-control"], app.PHOTO_CACHE_CONTROL)

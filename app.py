@@ -547,13 +547,19 @@ def download_photo(photo_path: str):
     except requests.RequestException as exc:
         upstream.close()
         raise _store_read_error() from exc
+    headers = {
+        "Content-Disposition": f"attachment; {filename}",
+        "Cache-Control": PHOTO_CACHE_CONTROL,
+    }
+    # With the length, a browser marks a download cut short by the store as failed
+    # instead of saving a truncated photo.
+    length = upstream.headers.get("Content-Length")
+    if length and length.isdigit() and not upstream.headers.get("Content-Encoding"):
+        headers["Content-Length"] = length
     return StreamingResponse(
         _download_chunks(upstream, first_chunk, chunks),
         media_type=media_type,
-        headers={
-            "Content-Disposition": f"attachment; {filename}",
-            "Cache-Control": PHOTO_CACHE_CONTROL,
-        },
+        headers=headers,
         background=BackgroundTask(upstream.close),
     )
 

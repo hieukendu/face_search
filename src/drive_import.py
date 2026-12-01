@@ -85,7 +85,9 @@ def download_drive_photo(photo: DrivePhoto, cache: dict | None = None) -> bytes 
         cache["version"] = None
     try:
         with BytesIO() as output:
-            gdown.download(id=photo.file_id, output=output, quiet=True, use_cookies=False)
+            gdown.download(
+                id=photo.file_id, output=output, quiet=True, use_cookies=False, timeout=(10, 60),
+            )
             if not output.tell():
                 raise DriveImportError("Google Drive không trả về nội dung ảnh.")
             return output.getvalue()
