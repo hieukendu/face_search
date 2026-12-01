@@ -209,6 +209,13 @@ def _positive_integer(value: str) -> int:
     return number
 
 
+def _non_negative_integer(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be at least 0")
+    return number
+
+
 def _progress(result: PhotoResult) -> None:
     if result.complete:
         status = "copied" if result.copied else "complete"
@@ -230,6 +237,10 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--limit", type=_positive_integer, help="Process only the first N photos.")
     mode.add_argument("--check", action="store_true", help="Check all keys without copying photos.")
     parser.add_argument("--report", type=Path, help="Write a JSON report of incomplete photos.")
+    parser.add_argument(
+        "--offset", type=_non_negative_integer, default=0,
+        help="Start at this album position (0 = newest). Drive may refuse one part of the album for a day.",
+    )
     args = parser.parse_args(argv)
 
     unset = [name for name in R2_ENV if not os.environ.get(name)]
@@ -250,8 +261,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Cannot configure the R2 client ({type(exc).__name__}).", file=sys.stderr)
         return 1
 
-    selected = album[:args.limit]
-    print(f"Checking {len(selected)} of {len(album)} album photos.", file=sys.stderr, flush=True)
+    end = None if args.limit is None else args.offset + args.limit
+    selected = album[args.offset:end]
+    print(
+        f"Checking {len(selected)} of {len(album)} album photos (from position {args.offset}).",
+        file=sys.stderr, flush=True,
+    )
     results = []
     pending = []
     with closing(s3), ThreadPoolExecutor(max_workers=args.workers) as executor:

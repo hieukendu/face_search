@@ -239,6 +239,13 @@ class CopyPhotosTest(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertEqual(summary["album"], 2)
             self.assertEqual(summary["complete"], 1)
+            status, summary, progress = self.run_job(album, s3, "--offset", "1", "--limit", "1")
+            self.assertEqual(status, 1)
+            self.assertEqual(summary["complete"], 1)
+            self.assertIn("complete: second.png", progress)
+            status, summary, _ = self.run_job(album, s3, "--offset", "1", "--check")
+            self.assertEqual(status, 1)
+            self.assertEqual(summary["complete"], 1)
         listing.assert_not_called()
 
 
