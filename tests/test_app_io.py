@@ -13,11 +13,13 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+import requests
 from fastapi.testclient import TestClient
 
 import app
 from src.drive_import import DRIVE_FOLDER_URL, DriveImportError, DrivePhoto
 from src.search_engine import SearchEngine
+from src.thumbnails import render_thumbnail_bytes
 from src.vector_store import VectorStore
 
 
@@ -44,6 +46,35 @@ class Encoder:
         return self.vector
 
 
+STORE_URL = "https://photos.example.test"
+
+
+class StoreResponse:
+    def __init__(self, status, chunks=(), read_error=None):
+        self.status_code = status
+        self.chunks = chunks
+        self.read_error = read_error
+        self.closed = False
+
+    @property
+    def content(self):
+        raise AssertionError("Store originals must be streamed.")
+
+    def iter_content(self, chunk_size):
+        yield from self.chunks
+        if self.read_error:
+            raise self.read_error
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+
 class AppIOTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="face-search-test-")
@@ -62,11 +93,16 @@ class AppIOTest(unittest.TestCase):
         for name, value in (
             ("PROJECT_ROOT", self.root), ("EVENT_PHOTOS_DIR", self.album),
             ("STORAGE_DIR", self.storage), ("_runtime", self.runtime),
-            ("_drive_photo_map", None),
         ):
             patcher = patch.object(app, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("PHOTO_STORE_URL", None)
+        app._album_photo_keys.cache_clear()
+        self.addCleanup(app._album_photo_keys.cache_clear)
         self.client = TestClient(app.app)
         self.addCleanup(self.client.close)
 
@@ -90,6 +126,16 @@ class AppIOTest(unittest.TestCase):
         path.write_bytes(contents if contents is not None else photo_bytes())
         self.store.add_face(self.encoder.vector, str(path.relative_to(self.root)), [0, 0, 10, 10])
         return path
+
+    def write_metadata_album(self, *relative_paths):
+        self.storage.mkdir(parents=True, exist_ok=True)
+        (self.storage / "metadata.json").write_text(
+            json.dumps({
+                str(i): {"photo_path": f"data/event_photos/{relative}"}
+                for i, relative in enumerate(relative_paths)
+            }),
+            encoding="utf-8",
+        )
 
     def test_import_saves_all_faces_once_and_survives_reload(self):
         with patch.object(self.store, "save", wraps=self.store.save) as save:
@@ -207,7 +253,6 @@ class AppIOTest(unittest.TestCase):
                 models / "scrfd_10g.onnx",
                 models / "arcface_w600k_r50.onnx",
                 self.storage / "metadata.json",
-                self.storage / "drive_import.json",
             ):
                 path.write_bytes(b"{}")
             # A checkout without LFS objects: the index is only a pointer.
@@ -272,35 +317,99 @@ class AppIOTest(unittest.TestCase):
                 path = self.root / match["photo_path"]
                 self.assertEqual(bundle.read("anh-cua-ban/" + path.name), path.read_bytes())
 
-    def test_search_and_download_fall_back_to_drive_when_local_photo_is_missing(self):
-        self.store.add_face(
-            self.encoder.vector,
-            r"data\event_photos\remote.png",
-            [0, 0, 10, 10],
+    def test_search_results_download_the_original_from_the_store(self):
+        relative = "team/remote.png"
+        self.write_metadata_album(relative)
+        self.store.add_face(self.encoder.vector, r"data\event_photos\team\remote.png", [0, 0, 10, 10])
+        os.environ["PHOTO_STORE_URL"] = STORE_URL
+        response = self.client.post(
+            "/search", files={"file": ("selfie.png", photo_bytes(), "image/png")},
         )
-        remote = photo_bytes(123)
-        with patch.object(
-            app,
-            "_drive_photo_map",
-            {"remote.png": DrivePhoto("remote-id", "remote.png")},
+        self.assertEqual(response.status_code, 200)
+        match = response.json()["matches"][0]
+        self.assertEqual(match["photo_url"], "/event-photos/team/remote.png")
+
+        original = photo_bytes(123)
+        upstream = StoreResponse(200, (original[:20], original[20:]))
+        with patch.object(requests.Session, "request", return_value=upstream) as get:
+            download = self.client.get(match["download_url"])
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.content, original)
+        self.assertEqual(download.headers["content-type"], "image/png")
+        self.assertEqual(download.headers["content-disposition"], 'attachment; filename="remote.png"')
+        self.assertEqual(download.headers["cache-control"], app.PHOTO_CACHE_CONTROL)
+        self.assertTrue(upstream.closed)
+        self.assertEqual(get.call_args.kwargs["url"], f"{STORE_URL}/originals/team/remote.png")
+        self.assertTrue(get.call_args.kwargs["stream"])
+
+    def test_store_download_handles_quoted_and_unicode_attachment_names(self):
+        self.write_metadata_album('ảnh "một".jpg')
+        os.environ["PHOTO_STORE_URL"] = STORE_URL
+        with patch.object(requests.Session, "request", return_value=StoreResponse(200, (b"bytes",))):
+            response = self.client.get("/downloads/photo/%E1%BA%A3nh%20%22m%E1%BB%99t%22.jpg")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "image/jpeg")
+        self.assertEqual(
+            response.headers["content-disposition"],
+            "attachment; filename*=UTF-8''%E1%BA%A3nh%20_m%E1%BB%99t_.jpg",
+        )
+
+    def test_store_download_maps_missing_and_unavailable_originals(self):
+        self.write_metadata_album("remote.jpg")
+        os.environ["PHOTO_STORE_URL"] = STORE_URL
+        url = "/downloads/photo/remote.jpg"
+        cases = (
+            (StoreResponse(404), None, 404),
+            (StoreResponse(403), None, 502),
+            (StoreResponse(503), None, 502),
+            (None, requests.Timeout("connection timed out"), 502),
+            (StoreResponse(200, read_error=requests.ConnectionError("read timed out")), None, 502),
+        )
+        for upstream, error, status in cases:
+            with (
+                self.subTest(status=status, error=error),
+                patch.object(requests.Session, "request", return_value=upstream, side_effect=error),
+            ):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, status)
+                self.assertIn("PHOTO_STORE_URL", response.json()["detail"])
+                if upstream is not None:
+                    self.assertTrue(upstream.closed)
+
+    def test_zip_streams_store_originals_into_the_archive(self):
+        self.write_metadata_album("team/ảnh.png", "remote.jpg")
+        os.environ["PHOTO_STORE_URL"] = STORE_URL
+        first = StoreResponse(200, (b"first ", b"original"))
+        second = StoreResponse(200, (b"second original",))
+        photos = ["data/event_photos/team/ảnh.png", "data/event_photos/remote.jpg", "team/ảnh.png"]
+        with patch.object(requests.Session, "request", side_effect=[first, second]) as get:
+            response = self.client.post("/downloads/zip", json={"photos": photos})
+        self.assertEqual(response.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            self.assertEqual(archive.namelist(), ["anh-cua-ban/team/ảnh.png", "anh-cua-ban/remote.jpg"])
+            self.assertEqual(archive.read("anh-cua-ban/team/ảnh.png"), b"first original")
+            self.assertEqual(archive.read("anh-cua-ban/remote.jpg"), b"second original")
+        self.assertEqual(
+            [call.args[1] for call in get.call_args_list],
+            [f"{STORE_URL}/originals/team/%E1%BA%A3nh.png", f"{STORE_URL}/originals/remote.jpg"],
+        )
+        self.assertTrue(first.closed and second.closed)
+
+    def test_zip_reports_store_errors_before_sending_an_archive(self):
+        self.write_metadata_album("remote.jpg")
+        os.environ["PHOTO_STORE_URL"] = STORE_URL
+        for upstream, status in (
+            (StoreResponse(404), 404),
+            (StoreResponse(200, (b"partial",), requests.ConnectionError("read timed out")), 502),
         ):
-            with patch.object(app, "download_drive_photo", return_value=remote) as download:
-                response = self.client.post(
-                    "/search",
-                    files={"file": ("selfie.png", photo_bytes(), "image/png")},
-                )
-                self.assertEqual(response.status_code, 200)
-                match = response.json()["matches"][0]
-                self.assertEqual(match["photo_url"], "/event-photos/remote.png")
-                self.assertEqual(self.client.get(match["photo_url"]).content, remote)
-                self.assertEqual(self.client.get(match["download_url"]).content, remote)
-                zipped = self.client.post(
-                    "/downloads/zip", json={"photos": [match["photo_path"]]}
-                )
-                self.assertEqual(zipped.status_code, 200)
-                with zipfile.ZipFile(io.BytesIO(zipped.content)) as bundle:
-                    self.assertEqual(bundle.read("anh-cua-ban/remote.png"), remote)
-                self.assertGreaterEqual(download.call_count, 3)
+            with (
+                self.subTest(status=status),
+                patch.object(requests.Session, "request", return_value=upstream),
+            ):
+                response = self.client.post("/downloads/zip", json={"photos": ["remote.jpg"]})
+            self.assertEqual(response.status_code, status)
+            self.assertIn("PHOTO_STORE_URL", response.json()["detail"])
+            self.assertTrue(upstream.closed)
 
     def test_blob_search_reuses_search_pipeline_and_deletes_query_blob(self):
         self.indexed_photo("one.png")
@@ -360,10 +469,15 @@ class AppIOTest(unittest.TestCase):
     def test_download_cannot_read_outside_album_or_non_images(self):
         (self.root / "secret.png").write_bytes(b"secret")
         (self.album / "notes.txt").write_text("not an image")
-        for path in ("secret.png", "data/event_photos/../../secret.png", "data/event_photos/notes.txt", "\x00"):
+        for path, status in (
+            ("secret.png", 404),
+            ("data/event_photos/../../secret.png", 400),
+            ("data/event_photos/notes.txt", 400),
+            ("\x00", 400),
+        ):
             with self.subTest(path=path):
                 response = self.client.post("/downloads/zip", json={"photos": [path]})
-                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.status_code, status)
         response = self.client.get("/downloads/photo/%2E%2E/%2E%2E/secret.png")
         self.assertEqual(response.status_code, 400)
 
@@ -549,29 +663,70 @@ class AppIOTest(unittest.TestCase):
         self.assertEqual(img_third.shape[:2], (300, 150))
         self.assertEqual(len(list(cache_dir.glob("*.jpg"))), 2)
 
-    def test_thumbnail_falls_back_to_drive_and_caches_for_the_cdn(self):
-        remote = photo_bytes(140, width=1200, height=800)
-        drive_map = {"remote.png": DrivePhoto("remote-id", "remote.png")}
-        with patch.object(app, "_drive_photo_map", drive_map):
-            with patch.object(app, "download_drive_photo", return_value=remote) as download:
-                first = self.client.get("/thumbnails/remote.png", params={"w": 300})
-                second = self.client.get("/thumbnails/remote.png", params={"w": 300})
-                missing = self.client.get("/thumbnails/not-in-album.png", params={"w": 300})
-                original = self.client.get("/event-photos/remote.png")
+    def test_store_redirects_select_renditions_and_cache_the_album_lookup(self):
+        self.write_metadata_album("team/ảnh #1.png")
+        os.environ["PHOTO_STORE_URL"] = STORE_URL
+        relative = "team/%E1%BA%A3nh%20%231.png"
+        with (
+            patch.object(app, "_list_event_photos", wraps=app._list_event_photos) as listing,
+            patch.object(requests.Session, "request", side_effect=AssertionError("Unexpected HTTP request")),
+        ):
+            for width, rendition in ((None, 720), (120, 720), (720, 720), (721, 1600), (1600, 1600)):
+                with self.subTest(width=width):
+                    query = {} if width is None else {"w": width}
+                    response = self.client.get(
+                        f"/thumbnails/{relative}", params=query, follow_redirects=False,
+                    )
+                    self.assertEqual(response.status_code, 302)
+                    self.assertEqual(response.headers["location"], f"{STORE_URL}/w{rendition}/{relative}")
+                    self.assertEqual(response.headers["cache-control"], app.PHOTO_CACHE_CONTROL)
 
-        self.assertEqual(first.status_code, 200)
-        self.assertEqual(first.headers["content-type"], "image/jpeg")
-        self.assertIn("s-maxage=", first.headers["cache-control"])
-        thumb = cv2.imdecode(np.frombuffer(first.content, dtype=np.uint8), cv2.IMREAD_COLOR)
-        self.assertEqual(thumb.shape[:2], (200, 300))
-        self.assertEqual(second.content, first.content)
-        self.assertEqual(missing.status_code, 404)
-        self.assertEqual(original.content, remote)
-        self.assertIn("s-maxage=", original.headers["cache-control"])
-        # Drive thumbnails rely on the CDN, not the instance disk: nothing is
-        # written to /tmp, and a name outside the album never reaches Drive.
-        self.assertEqual(download.call_count, 3)
-        self.assertFalse((self.storage / "thumbnails").exists())
+            original = self.client.get(f"/event-photos/{relative}", follow_redirects=False)
+            self.assertEqual(original.status_code, 302)
+            self.assertEqual(original.headers["location"], f"{STORE_URL}/originals/{relative}")
+            self.assertEqual(original.headers["cache-control"], app.PHOTO_CACHE_CONTROL)
+            listing.assert_called_once_with()
+
+    def test_store_serves_only_listed_album_photos(self):
+        self.write_metadata_album("listed.png")
+        os.environ["PHOTO_STORE_URL"] = STORE_URL
+        with patch.object(requests.Session, "request", side_effect=AssertionError("Unexpected HTTP request")):
+            for prefix in ("/thumbnails", "/event-photos", "/downloads/photo"):
+                response = self.client.get(f"{prefix}/unlisted.png", follow_redirects=False)
+                self.assertEqual(response.status_code, 404)
+            response = self.client.post("/downloads/zip", json={"photos": ["unlisted.png"]})
+            self.assertEqual(response.status_code, 404)
+            self.assertEqual(self.client.get("/event-photos/listed.png", follow_redirects=False).status_code, 302)
+            self.write_metadata_album("replacement.png")
+            self.assertEqual(self.client.get("/event-photos/listed.png", follow_redirects=False).status_code, 404)
+            self.assertEqual(self.client.get("/event-photos/replacement.png", follow_redirects=False).status_code, 302)
+
+    def test_store_url_is_required_only_for_listed_remote_photos(self):
+        self.write_metadata_album("listed.png")
+        for prefix in ("/thumbnails", "/event-photos", "/downloads/photo"):
+            with self.subTest(prefix=prefix):
+                response = self.client.get(f"{prefix}/listed.png", follow_redirects=False)
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("PHOTO_STORE_URL", response.json()["detail"])
+        response = self.client.post("/downloads/zip", json={"photos": ["listed.png"]})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("PHOTO_STORE_URL", response.json()["detail"])
+
+    def test_local_files_take_priority_over_the_store(self):
+        original = photo_bytes(123)
+        self.indexed_photo("local.png", original)
+        os.environ["PHOTO_STORE_URL"] = STORE_URL
+        with patch.object(requests.Session, "request", side_effect=AssertionError("Unexpected HTTP request")):
+            inline = self.client.get("/event-photos/local.png")
+            attachment = self.client.get("/downloads/photo/local.png")
+            thumbnail = self.client.get("/thumbnails/local.png")
+        self.assertEqual(inline.status_code, 200)
+        self.assertEqual(inline.content, original)
+        self.assertEqual(attachment.status_code, 200)
+        self.assertEqual(attachment.content, original)
+        self.assertEqual(attachment.headers["content-disposition"], 'attachment; filename="local.png"')
+        self.assertEqual(thumbnail.status_code, 200)
+        self.assertEqual(thumbnail.headers["content-type"], "image/jpeg")
 
     def test_thumbnail_rejects_invalid_missing_traversal_symlink_non_image_and_corrupt(self):
         outside = self.root / "secret.png"
@@ -704,17 +859,16 @@ class AppIOTest(unittest.TestCase):
         self.assertEqual(resp_bad.json()["total"], 0)
 
     def test_render_thumbnail_bytes_resizes_and_rejects_corrupt_input(self):
-        encoded = app._render_thumbnail_bytes(photo_bytes(110, width=1000, height=500), 400)
+        encoded = render_thumbnail_bytes(photo_bytes(110, width=1000, height=500), 400)
         decoded = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
         self.assertEqual(decoded.shape[:2], (200, 400))
 
-        small = app._render_thumbnail_bytes(photo_bytes(110, width=180, height=120), 720)
+        small = render_thumbnail_bytes(photo_bytes(110, width=180, height=120), 720)
         decoded_small = cv2.imdecode(np.frombuffer(small, dtype=np.uint8), cv2.IMREAD_COLOR)
         self.assertEqual(decoded_small.shape[:2], (120, 180))
 
-        with self.assertRaises(app.HTTPException) as ctx:
-            app._render_thumbnail_bytes(b"not-an-image", 400)
-        self.assertEqual(ctx.exception.status_code, 422)
+        with self.assertRaises(ValueError):
+            render_thumbnail_bytes(b"not-an-image", 400)
 
 
 if __name__ == "__main__":

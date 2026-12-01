@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import gdown
 import requests
@@ -24,6 +25,14 @@ class DriveImportError(RuntimeError):
 class DrivePhoto:
     file_id: str
     name: str
+
+
+def album_name_parts(name: str) -> tuple[str, str]:
+    """Return the stem and suffix used around the digest in an album filename."""
+    path = Path(name)
+    # Drive allows characters that Windows filenames cannot use.
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", path.stem)
+    return stem.strip(" .")[:100] or "photo", path.suffix.lower()
 
 
 def list_drive_photos() -> list[DrivePhoto]:
@@ -75,18 +84,11 @@ def download_drive_photo(photo: DrivePhoto, cache: dict | None = None) -> bytes 
             pass  # Keep gdown's confirmation/permission handling as fallback.
         cache["version"] = None
     try:
-        with TemporaryDirectory(prefix="face-search-drive-") as directory:
-            # Never use a remote filename as a local destination.
-            destination = Path(directory) / ("photo" + Path(photo.name).suffix.lower())
-            downloaded = gdown.download(
-                id=photo.file_id,
-                output=str(destination),
-                quiet=True,
-                use_cookies=False,
-            )
-            if downloaded is None or not destination.is_file():
+        with BytesIO() as output:
+            gdown.download(id=photo.file_id, output=output, quiet=True, use_cookies=False)
+            if not output.tell():
                 raise DriveImportError("Google Drive không trả về nội dung ảnh.")
-            return destination.read_bytes()
+            return output.getvalue()
     except Exception as exc:
         raise DriveImportError(
             f"Không tải được ảnh {photo.name}. Kiểm tra quyền tải xuống và thử lại."

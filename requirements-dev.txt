@@ -10,3 +10,4 @@ pandas
 scikit-learn
 jinja2
 Pillow
+boto3
