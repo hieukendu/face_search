@@ -7,31 +7,35 @@ import html
 import io
 import json
 import os
-import re
 import tempfile
 import threading
 import zipfile
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 import cv2
 import numpy as np
+import requests
 from fastapi import FastAPI, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse,
+)
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from src.drive_import import (
     DRIVE_FOLDER_URL,
     IMAGE_SUFFIXES,
-    DrivePhoto,
     DriveImportError,
+    album_name_parts,
     download_drive_photo,
     list_drive_photos,
 )
 from src.face_encoder import FaceEncoder
 from src.search_engine import SearchEngine
+from src.thumbnails import render_thumbnail_image
 from src.vector_store import VectorStore
 
 
@@ -40,11 +44,9 @@ EVENT_PHOTOS_DIR = PROJECT_ROOT / "data" / "event_photos"
 MODELS_DIR = PROJECT_ROOT / "models"
 STORAGE_DIR = PROJECT_ROOT / "storage"
 BLOB_CLIENT_BUNDLE = PROJECT_ROOT / "static" / "vercel-blob-client.js"
-# Album filenames carry a content digest ("name__<sha256-12>.jpg"), so a URL
-# always names the same bytes. Browsers keep a copy for a day; Vercel's CDN
-# keeps one (s-maxage) for this deployment, and a new deployment starts a fresh
-# cache. One Drive download per photo and width then serves every later visitor
-# from the edge. To pull a removed photo at once: `vercel cache purge --type cdn`.
+# Album filenames carry a content digest. Browsers cache these responses for
+# a day, and Vercel's CDN caches them for the deployment. The public object store
+# serves the immutable originals and renditions behind the redirect URLs.
 PHOTO_CACHE_CONTROL = "public, max-age=86400, s-maxage=31536000"
 if os.environ.get("VERCEL") != "1":
     EVENT_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
@@ -54,7 +56,6 @@ app = FastAPI(title="Face Search")
 _runtime = None
 _runtime_lock = threading.RLock()
 _import_lock = threading.Lock()
-_drive_photo_map = None
 
 
 def _read_config() -> dict:
@@ -297,15 +298,15 @@ def _result_for_api(result: dict) -> dict:
     return output
 
 
-def _resolve_download_photo(photo_path: str | Path) -> Path:
-    """Only serve actual photos inside the event album, including symlink checks."""
+def _resolve_local_photo(relative: str) -> Path | None:
+    """Resolve a local album photo and reject symlinks that escape the album."""
     try:
-        candidate = (PROJECT_ROOT / photo_path).resolve()
+        candidate = (EVENT_PHOTOS_DIR / relative).resolve()
         candidate.relative_to(EVENT_PHOTOS_DIR.resolve())
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="Đường dẫn ảnh không hợp lệ.") from exc
     if not candidate.is_file():
-        raise HTTPException(status_code=404, detail="Ảnh không còn trong album.")
+        return None
     if candidate.suffix.lower() not in IMAGE_SUFFIXES:
         raise HTTPException(status_code=400, detail="Tệp không phải ảnh được hỗ trợ.")
     return candidate
@@ -318,68 +319,80 @@ def _normalize_photo_key(photo_path: str | Path) -> str:
     if marker_position >= 0:
         value = value[marker_position + len(marker):]
     parts = value.split("/")
-    if not value or any(part in {"", ".", ".."} for part in parts):
+    if "\x00" in value or any(part in {"", ".", ".."} for part in parts):
         raise HTTPException(status_code=400, detail="Đường dẫn ảnh không hợp lệ.")
     if Path(value).suffix.lower() not in IMAGE_SUFFIXES:
         raise HTTPException(status_code=400, detail="Tệp không phải ảnh được hỗ trợ.")
     return "/".join(parts)
 
 
-def _load_drive_photo_map() -> dict[str, DrivePhoto]:
-    global _drive_photo_map
-    if _drive_photo_map is not None:
-        return _drive_photo_map
-    mapping = {}
+def _album_source_version(path: Path) -> tuple[Path, int, int] | None:
     try:
-        payload = json.loads((STORAGE_DIR / "drive_import.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        payload = {}
-    if isinstance(payload, dict):
-        for file_id, record in payload.items():
-            if not isinstance(record, dict) or not record.get("photo_path"):
-                continue
-            relative = _normalize_photo_key(record["photo_path"])
-            mapping.setdefault(relative, DrivePhoto(file_id, Path(relative).name))
-    _drive_photo_map = mapping
-    return mapping
+        stat = path.stat()
+    except OSError:
+        return None
+    return path, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _get_remote_photo(relative: str) -> tuple[DrivePhoto, bytes]:
-    photo = _load_drive_photo_map().get(relative)
-    if photo is None:
-        raise HTTPException(status_code=404, detail="Ảnh không còn trong album.")
-    try:
-        contents = download_drive_photo(photo, {})
-    except DriveImportError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    if contents is None:
-        raise HTTPException(status_code=502, detail="Không đọc được ảnh từ Google Drive.")
-    return photo, contents
+@lru_cache(maxsize=1)
+def _album_photo_keys(album_version, metadata_version) -> frozenset[str]:
+    """Cache album membership by the versions of the local root and metadata."""
+    return frozenset(relative for _, relative, _ in _list_event_photos())
 
 
-def _photo_response(photo_path: str, as_attachment: bool = False):
+def _photo_reference(photo_path: str) -> tuple[str, Path | None]:
     relative = _normalize_photo_key(photo_path)
-    try:
-        local_path = _resolve_download_photo(EVENT_PHOTOS_DIR / relative)
-    except HTTPException as exc:
-        if exc.status_code != 404:
-            raise
-    else:
-        if as_attachment:
-            return FileResponse(local_path, filename=local_path.name)
-        return FileResponse(local_path)
+    local_path = _resolve_local_photo(relative)
+    if local_path is None and relative not in _album_photo_keys(
+        _album_source_version(EVENT_PHOTOS_DIR),
+        _album_source_version(STORAGE_DIR / "metadata.json"),
+    ):
+        raise HTTPException(status_code=404, detail="Ảnh không còn trong album.")
+    return relative, local_path
 
-    photo, contents = _get_remote_photo(relative)
-    headers = {"Cache-Control": PHOTO_CACHE_CONTROL}
-    if as_attachment:
-        headers["Content-Disposition"] = f'attachment; filename="{photo.name.replace(chr(34), "_")}"'
-    media_type = "image/png" if Path(photo.name).suffix.lower() == ".png" else "image/jpeg"
-    return Response(content=contents, media_type=media_type, headers=headers)
+
+def _photo_store_url(prefix: str, relative: str) -> str:
+    base = os.environ.get("PHOTO_STORE_URL", "").strip().rstrip("/")
+    if not base:
+        raise HTTPException(
+            status_code=503,
+            detail="Chưa đặt PHOTO_STORE_URL. Hãy đặt URL HTTPS công khai của kho ảnh.",
+        )
+    return f"{base}/{prefix}/{quote(relative)}"
+
+
+def _store_redirect(prefix: str, relative: str) -> RedirectResponse:
+    return RedirectResponse(
+        _photo_store_url(prefix, relative),
+        status_code=302,
+        headers={"Cache-Control": PHOTO_CACHE_CONTROL},
+    )
+
+
+def _store_read_error() -> HTTPException:
+    return HTTPException(status_code=502, detail="Không đọc được ảnh từ kho ảnh (PHOTO_STORE_URL).")
+
+
+def _open_store_original(relative: str, get) -> requests.Response:
+    url = _photo_store_url("originals", relative)
+    try:
+        upstream = get(url, stream=True, timeout=(10, 60), allow_redirects=False)
+    except requests.RequestException as exc:
+        raise _store_read_error() from exc
+    if upstream.status_code == 200:
+        return upstream
+    upstream.close()
+    if upstream.status_code == 404:
+        raise HTTPException(status_code=404, detail="Ảnh không còn trong kho ảnh (PHOTO_STORE_URL).")
+    raise _store_read_error()
 
 
 @app.get("/event-photos/{photo_path:path}")
 def event_photo(photo_path: str):
-    return _photo_response(photo_path)
+    relative, local_path = _photo_reference(photo_path)
+    if local_path is not None:
+        return FileResponse(local_path)
+    return _store_redirect("originals", relative)
 
 
 class PhotoDownloads(BaseModel):
@@ -418,63 +431,32 @@ def list_photos(
     }
 
 
-def _render_thumbnail_image(image: np.ndarray, w: int) -> bytes:
-    """Resize a BGR image so its longest edge is at most w (never upscaling) and encode as JPEG."""
-    if image is None or image.size == 0:
-        raise HTTPException(status_code=422, detail="Không thể đọc tệp ảnh.")
-    height, width = image.shape[:2]
-    longest = max(height, width)
-    if longest > w:
-        scale = w / longest
-        new_width = min(w, max(1, int(round(width * scale))))
-        new_height = min(w, max(1, int(round(height * scale))))
-        image = cv2.resize(image, (new_width, new_height), interpolation=cv2.INTER_AREA)
-    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-    if not ok:
-        raise HTTPException(status_code=500, detail="Không thể tạo ảnh thu nhỏ.")
-    return encoded.tobytes()
-
-
-def _render_thumbnail_bytes(contents: bytes, w: int) -> bytes:
-    """Decode raw image bytes (e.g. from remote/Blob storage) and encode a resized JPEG thumbnail."""
-    if not contents:
-        raise HTTPException(status_code=422, detail="Không thể đọc tệp ảnh.")
-    image = cv2.imdecode(np.frombuffer(contents, dtype=np.uint8), cv2.IMREAD_COLOR)
-    return _render_thumbnail_image(image, w)
-
-
 @app.get("/thumbnails/{photo_path:path}")
 def get_thumbnail(
     photo_path: str,
     w: int = Query(default=720, ge=120, le=1600),
 ):
-    relative = _normalize_photo_key(photo_path)
-    try:
-        path = _resolve_download_photo(EVENT_PHOTOS_DIR / relative)
-    except HTTPException as exc:
-        if exc.status_code != 404:
-            raise
-        path = None
-
+    relative, path = _photo_reference(photo_path)
     if path is None:
-        # Deployed album (Vercel): the original lives on Google Drive only. The
-        # CDN keeps the result (PHOTO_CACHE_CONTROL), so no instance disk cache:
-        # 2,800 photos x 2 widths would outgrow the 512 MB /tmp of one instance.
-        _, contents = _get_remote_photo(relative)
-        jpeg_bytes = _render_thumbnail_bytes(contents, w)
-    else:
+        return _store_redirect("w720" if w <= 720 else "w1600", relative)
+
+    try:
+        stat = path.stat()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Ảnh không còn trong album.") from exc
+    relative = path.relative_to(EVENT_PHOTOS_DIR.resolve()).as_posix()
+    cache_key = hashlib.sha256(
+        f"{relative}\0{stat.st_mtime_ns}\0{stat.st_size}\0{w}".encode("utf-8")
+    ).hexdigest()
+    jpeg_bytes = _read_thumbnail_cache(cache_key)
+    if jpeg_bytes is None:
         try:
-            stat = path.stat()
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="Ảnh không còn trong album.") from exc
-        relative = path.relative_to(EVENT_PHOTOS_DIR.resolve()).as_posix()
-        cache_key = hashlib.sha256(
-            f"{relative}\0{stat.st_mtime_ns}\0{stat.st_size}\0{w}".encode("utf-8")
-        ).hexdigest()
-        jpeg_bytes = _read_thumbnail_cache(cache_key)
-        if jpeg_bytes is None:
-            jpeg_bytes = _render_thumbnail_image(cv2.imread(str(path), cv2.IMREAD_COLOR), w)
-            _write_thumbnail_cache(cache_key, jpeg_bytes)
+            jpeg_bytes = render_thumbnail_image(cv2.imread(str(path), cv2.IMREAD_COLOR), w)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Không thể đọc tệp ảnh.") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail="Không thể tạo ảnh thu nhỏ.") from exc
+        _write_thumbnail_cache(cache_key, jpeg_bytes)
     return Response(
         content=jpeg_bytes,
         media_type="image/jpeg",
@@ -539,9 +521,47 @@ def vercel_blob_client_script():
     )
 
 
+def _download_chunks(upstream, first_chunk, chunks):
+    with upstream:
+        if first_chunk:
+            yield first_chunk
+        yield from chunks
+
+
 @app.get("/downloads/photo/{photo_path:path}")
 def download_photo(photo_path: str):
-    return _photo_response(photo_path, as_attachment=True)
+    relative, local_path = _photo_reference(photo_path)
+    if local_path is not None:
+        return FileResponse(local_path, filename=local_path.name)
+
+    name = Path(relative).name.replace('"', "_")
+    name = "".join(char if char.isprintable() else "_" for char in name)
+    filename = f'filename="{name}"' if name.isascii() else f"filename*=UTF-8''{quote(name, safe='')}"
+    media_type = "image/png" if Path(relative).suffix.lower() == ".png" else "image/jpeg"
+
+    upstream = _open_store_original(relative, requests.get)
+    chunks = upstream.iter_content(chunk_size=64 * 1024)
+    # Detect a read failure before sending the attachment headers.
+    try:
+        first_chunk = next(chunks, b"")
+    except requests.RequestException as exc:
+        upstream.close()
+        raise _store_read_error() from exc
+    headers = {
+        "Content-Disposition": f"attachment; {filename}",
+        "Cache-Control": PHOTO_CACHE_CONTROL,
+    }
+    # With the length, a browser marks a download cut short by the store as failed
+    # instead of saving a truncated photo.
+    length = upstream.headers.get("Content-Length")
+    if length and length.isdigit() and not upstream.headers.get("Content-Encoding"):
+        headers["Content-Length"] = length
+    return StreamingResponse(
+        _download_chunks(upstream, first_chunk, chunks),
+        media_type=media_type,
+        headers=headers,
+        background=BackgroundTask(upstream.close),
+    )
 
 
 def _archive_chunks(archive):
@@ -556,31 +576,29 @@ def _archive_chunks(archive):
 def download_photos(request: PhotoDownloads):
     # Validate the complete selection before creating an archive. Do not silently
     # return an incomplete ZIP when an original has been removed.
-    references = []
-    for requested_path in dict.fromkeys(request.photos):
-        relative = _normalize_photo_key(requested_path)
-        try:
-            local_path = _resolve_download_photo(EVENT_PHOTOS_DIR / relative)
-        except HTTPException as exc:
-            if exc.status_code != 404:
-                raise
-            if relative not in _load_drive_photo_map():
-                if "data/event_photos/" not in str(requested_path).replace("\\", "/").lower():
-                    raise HTTPException(status_code=400, detail="Đường dẫn ảnh không hợp lệ.")
-                raise HTTPException(status_code=404, detail="Ảnh không còn trong album.")
-            local_path = None
-        references.append((relative, local_path))
+    references = dict.fromkeys(_photo_reference(path) for path in request.photos)
     archive = tempfile.TemporaryFile()
     try:
         # JPEG/PNG are already compressed. ZIP_STORED avoids recompressing them.
-        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
+        with (
+            zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle,
+            requests.Session() as session,
+        ):
             for relative, local_path in references:
+                arcname = "anh-cua-ban/" + relative
                 if local_path is not None:
-                    bundle.write(local_path, arcname="anh-cua-ban/" + relative)
+                    bundle.write(local_path, arcname=arcname)
                 else:
-                    _, contents = _get_remote_photo(relative)
-                    bundle.writestr("anh-cua-ban/" + relative, contents)
+                    with (
+                        _open_store_original(relative, session.get) as upstream,
+                        bundle.open(arcname, "w") as entry,
+                    ):
+                        for chunk in upstream.iter_content(chunk_size=64 * 1024):
+                            entry.write(chunk)
         archive.seek(0)
+    except requests.RequestException as exc:
+        archive.close()
+        raise _store_read_error() from exc
     except Exception:
         archive.close()
         raise
@@ -900,7 +918,6 @@ def _runtime_files(config: dict) -> list[Path]:
         MODELS_DIR / config.get("embedding_model", "arcface_w600k_r50.onnx"),
         STORAGE_DIR / "faces.faiss",
         STORAGE_DIR / "metadata.json",
-        STORAGE_DIR / "drive_import.json",
     ]
 
 
@@ -1041,11 +1058,7 @@ def _import_drive_photos():
                 report["duplicates_skipped"] += 1
                 continue
             digest = hashlib.sha256(contents).hexdigest()[:12]
-            suffix = Path(photo.name).suffix.lower()
-            # Drive allows names that are invalid on Windows. Keep a readable,
-            # bounded name and use the content hash to distinguish originals.
-            stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(photo.name).stem)
-            stem = stem.strip(" .")[:100] or "photo"
+            stem, suffix = album_name_parts(photo.name)
             destination = EVENT_PHOTOS_DIR / f"{stem}__{digest}{suffix}"
             existing = existing_photos.get(digest + suffix)
             with _runtime_lock:

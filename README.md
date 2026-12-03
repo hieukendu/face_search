@@ -218,7 +218,7 @@ Nguồn duy nhất là thư mục [Database](https://drive.google.com/drive/fold
 3. Xem số ảnh tìm thấy, số ảnh thêm mới, số khuôn mặt và lỗi của từng ảnh nếu có. Mỗi thời điểm chỉ chạy một đợt nhập.
 4. Gallery bên dưới tự cập nhật, hiển thị tối đa 24 ảnh mới nhất, xếp ảnh mới lên trước. Nhấn một ảnh để mở bản gốc.
 
-Ảnh gốc được lưu tại `data/event_photos/`, giữ nguyên nội dung. Toàn bộ đợt nhập dùng encoder, FAISS và cấu hình cũ; index/metadata và cache được lưu mỗi 50 ảnh và cuối đợt, chỉ ghi khi dữ liệu thay đổi. Không cần chạy `build_index.py` sau khi dùng giao diện. Tệp không phải JPG/JPEG/PNG được bỏ qua; lỗi tải/đọc một ảnh được báo riêng và các ảnh khác vẫn tiếp tục. Các tệp tải tạm được tự xóa cả khi có lỗi.
+Ảnh gốc được lưu tại `data/event_photos/`, giữ nguyên nội dung. Toàn bộ đợt nhập dùng encoder, FAISS và cấu hình cũ; index/metadata và cache được lưu mỗi 50 ảnh và cuối đợt, chỉ ghi khi dữ liệu thay đổi. Không cần chạy `build_index.py` sau khi dùng giao diện. Tệp không phải JPG/JPEG/PNG được bỏ qua; lỗi tải/đọc một ảnh được báo riêng và các ảnh khác vẫn tiếp tục. Ảnh tải về được xử lý trong bộ nhớ.
 
 Nhấn nhập lần nữa để lấy ảnh mới trên Drive. App lưu cache tại `storage/drive_import.json`, đối chiếu phiên bản Drive và file local trước khi bỏ qua ảnh không đổi, không tải nội dung và không embed lại. Khi Drive không cung cấp phiên bản, app tải và so hash như trước. Ảnh không có mặt cũng được ghi nhận theo cấu hình trong `storage/no_faces.json`. Cache chỉ được lưu sau khi index đã lưu thành công; lần đầu sau nâng cấp vẫn cần tải ảnh cũ để tạo cache. Nhập Drive không xóa ảnh/index cũ khi một ảnh bị gỡ hoặc thay thế trên Drive.
 
@@ -318,7 +318,7 @@ Nếu cài lại `requirements.txt`, gói CPU sẽ được yêu cầu cài lạ
 |---|---|---|
 | `GET` | `/` | Giao diện album, nhập Drive, tìm kiếm và tải ảnh |
 | `GET` | `/health` | Kiểm tra server hoạt động (liveness) |
-| `GET` | `/ready` | `200` khi bản deploy có đủ model, index, `metadata.json`, `drive_import.json`; `503` kèm danh sách file thiếu hoặc chỉ là con trỏ Git LFS |
+| `GET` | `/ready` | `200` khi bản deploy có đủ model, index và `metadata.json`; `503` kèm danh sách file thiếu hoặc chỉ là con trỏ Git LFS |
 | `POST` | `/events` | Nhập toàn bộ ảnh từ thư mục Drive cố định; không cần body |
 | `POST` | `/search` | Tìm ảnh bằng một selfie; multipart field `file` |
 | `GET` | `/event-photos/<đường-dẫn-ảnh>` | Xem ảnh sự kiện đã lưu |
@@ -372,6 +372,37 @@ Repo này **public**, còn `storage/faces.faiss` chứa embedding khuôn mặt (
 ### Không deploy tự động từ Git
 
 `vercel.json` có `"git": {"deploymentEnabled": false}`: Vercel **không** build khi push/merge (bản build từ GitHub không có model, index nên sẽ hỏng). Không xóa dòng này khi repo còn public.
+
+### Photo storage
+
+1. Tạo bucket Cloudflare R2. Kết nối một custom domain công khai qua HTTPS.
+2. Tạo token **Object Read & Write** chỉ cho bucket này. Đặt các biến môi trường
+   `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` và `R2_BUCKET`
+   trên máy chạy lệnh.
+3. Cài boto3 và chạy thử. Sau đó chạy cho cả album.
+
+   ```bash
+   python -m pip install boto3
+   python scripts/copy_photos_to_store.py --album-url https://facesearch-kappa.vercel.app --limit 5
+   python scripts/copy_photos_to_store.py --album-url https://facesearch-kappa.vercel.app --report copy-report.json
+   python scripts/copy_photos_to_store.py --album-url https://facesearch-kappa.vercel.app --check
+   ```
+
+   Chạy lại lệnh sao chép đến khi `complete` bằng `album`. Lệnh bỏ qua ảnh đã đủ ba tệp.
+   Nếu Drive tạm chặn tải ảnh, chờ hạn mức đặt lại (khoảng 24 giờ) rồi thử lại.
+   `--limit` chỉ kiểm tra một phần album và trả mã 1 nếu chưa xác nhận cả album.
+4. Chờ `--check` trả mã 0 và `missing_keys: 0`. Đặt `PHOTO_STORE_URL` trên Vercel
+   thành URL HTTPS của custom domain, ví dụ `https://photos.bkae.dev`. Sau đó deploy lại.
+
+Sau mỗi lần nhập ảnh mới, chạy lại lệnh sao chép và `--check` trước khi deploy.
+
+**Gỡ một ảnh** (ví dụ khi người trong ảnh yêu cầu): ảnh trên R2 là công khai và được cache tới 1 năm
+(`immutable`), nên xóa khỏi album thôi là chưa đủ.
+
+1. Xóa 3 tệp của ảnh trên R2: `originals/<tên>`, `w720/<tên>`, `w1600/<tên>`.
+2. Trên Cloudflare: Caching → Purge Cache → Custom Purge, dán 3 URL `https://<domain>/...` đó.
+3. Xóa ảnh khỏi album và index, deploy lại (bản deploy mới cũng xóa cache redirect của Vercel).
+Dùng `--album-url` trỏ đến server local đang hiển thị album mới nếu bản live vẫn dùng album cũ.
 
 ### Mỗi lần deploy
 
