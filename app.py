@@ -107,9 +107,18 @@ def _load_runtime():
         return _runtime
 
 
-def _decode_upload(contents: bytes):
+def _decode_upload(contents: bytes, suffix: str = ""):
     if not contents:
         raise ValueError("Uploaded file is empty")
+    if suffix.lower() == ".nef":
+        try:
+            import rawpy
+
+            with rawpy.imread(io.BytesIO(contents)) as raw:
+                rgb = raw.postprocess(use_camera_wb=True, output_bps=8)
+            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        except Exception as exc:
+            raise ValueError("Uploaded file is not a readable image") from exc
     image = cv2.imdecode(np.frombuffer(contents, dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None or image.size == 0:
         raise ValueError("Uploaded file is not a readable image")
@@ -1050,7 +1059,11 @@ def _import_drive_photos():
                 and cached_path.resolve().is_relative_to(EVENT_PHOTOS_DIR.resolve())
                 and record.get("stat") == [cached_path.stat().st_size, cached_path.stat().st_mtime_ns]
                 and record.get("config") == config_signature
-                and (cached_path.resolve() in indexed_paths or record.get("no_faces"))
+                and (
+                    cached_path.resolve() in indexed_paths
+                    or record.get("no_faces")
+                    or record.get("duplicate")
+                )
             ):
                 record = {}
             contents = download_drive_photo(photo, record)
@@ -1058,7 +1071,9 @@ def _import_drive_photos():
                 report["duplicates_skipped"] += 1
                 continue
             digest = hashlib.sha256(contents).hexdigest()[:12]
-            stem, suffix = album_name_parts(photo.name)
+            stem, source_suffix = album_name_parts(photo.name)
+            is_nef = source_suffix == ".nef"
+            suffix = ".jpg" if is_nef else source_suffix
             destination = EVENT_PHOTOS_DIR / f"{stem}__{digest}{suffix}"
             existing = existing_photos.get(digest + suffix)
             with _runtime_lock:
@@ -1070,12 +1085,19 @@ def _import_drive_photos():
                 else:
                     # Decode/encode before saving so corrupt downloads leave
                     # no broken image in the album. The face pipeline is unchanged.
-                    image = _decode_upload(contents)
+                    image = _decode_upload(contents, source_suffix)
                     faces = runtime["encoder"].encode_image(image)
                     if existing is not None:
                         destination = existing
                         report["photos_reindexed"] += 1
                     else:
+                        if is_nef:
+                            ok, encoded = cv2.imencode(
+                                ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 95]
+                            )
+                            if not ok:
+                                raise ValueError("Cannot encode NEF as JPEG")
+                            contents = encoded.tobytes()
                         destination.write_bytes(contents)
                         report["photos_uploaded"] += 1
                         existing_photos[digest + suffix] = destination
@@ -1097,7 +1119,9 @@ def _import_drive_photos():
                     "version": record.get("version"),
                     "photo_path": str(destination.relative_to(PROJECT_ROOT)),
                     "stat": [destination.stat().st_size, destination.stat().st_mtime_ns],
-                    "config": config_signature, "no_faces": digest in no_faces,
+                    "config": config_signature,
+                    "no_faces": digest in no_faces,
+                    "duplicate": bool(record.get("duplicate", False)),
                 }
         except Exception as exc:
             report["failed_photos"].append({"file": photo.name, "error": str(exc)})

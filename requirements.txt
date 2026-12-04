@@ -1,5 +1,6 @@
 numpy
 opencv-python-headless
+rawpy>=0.28.0,<0.29
 onnxruntime
 faiss-cpu
 fastapi

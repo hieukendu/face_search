@@ -14,6 +14,7 @@ import requests
 DRIVE_FOLDER_ID = "1Fw76RVGWqtaKqCVBnDi3TR3oFqOfHLd_"
 DRIVE_FOLDER_URL = f"https://drive.google.com/drive/folders/{DRIVE_FOLDER_ID}"
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
+DRIVE_IMAGE_SUFFIXES = IMAGE_SUFFIXES | {".nef"}
 _download_session = requests.Session()
 
 
@@ -49,7 +50,7 @@ def list_drive_photos() -> list[DrivePhoto]:
         photos = {}
         for file in files:
             name = file.path.replace("\\", "/").rsplit("/", 1)[-1]
-            if Path(name).suffix.lower() in IMAGE_SUFFIXES:
+            if Path(name).suffix.lower() in DRIVE_IMAGE_SUFFIXES:
                 photos.setdefault(file.id, DrivePhoto(file.id, name))
         return list(photos.values())
     except Exception as exc:
